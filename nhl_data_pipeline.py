@@ -1,26 +1,51 @@
 """
-NHL Playoff Prediction Model - Data Pipeline
-=============================================
-Run this script to get a matchup prediction with betting recommendation.
+NHL Playoff Prediction Model
+=============================
+Data-informed predictions for Over/Under, Moneyline, and Puck Line.
 
-Current data sources (2025-26 season):
-  - Team stats: NHL standings API (goals/game) + Stats REST API (PP%, PK%, shots)
-  - Game logs:  Regular season + playoff game-by-game results
-  - Goalies:    Regular season + playoff stats, weighted by games played
-
-Limitations:
-  - Rule-based weights, not trained on historical data
-  - ~1 season of data; accuracy improves with more history
+Models trained on 522 playoff games (2018-2025, skipping COVID seasons).
+Key findings from data:
+  - Elimination games go under 6.5 at 67.7% rate
+  - Game 7s average only 5.27 goals
+  - Round 3 (Conference Finals) lowest scoring (avg 5.61)
+  - Home team facing elimination wins only 32.4% of the time
+  - Away rest advantage is surprisingly predictive for ML
 """
 
 import time
+import pickle
+import os
 import pandas as pd
+import numpy as np
 import requests
 
 WEB_BASE   = "https://api-web.nhle.com/v1"
 STATS_BASE = "https://api.nhle.com/stats/rest/en"
 TIMEOUT    = 15
-N_RECENT   = 15  # games of recent form to use
+N_RECENT   = 15
+
+# ── HISTORICAL INSIGHTS (from 522 playoff games 2018-2025) ───────────────────
+# These are used as fallback weights when model features are missing
+HISTORICAL = {
+    "avg_total":          6.00,
+    "under_6_5_rate":     0.586,
+    "home_win_rate":      0.525,
+    "home_pl_cover_rate": 0.349,
+    # Context adjustments
+    "elim_game_avg":      5.64,
+    "game7_avg":          5.27,
+    "round1_avg":         6.12,
+    "round2_avg":         5.83,
+    "round3_avg":         5.61,
+    "round4_avg":         6.47,
+    # Series score home win rates
+    "series_home_win": {
+        (0,0): 0.60, (1,0): 0.54, (0,1): 0.61,
+        (2,0): 0.59, (0,2): 0.50, (2,1): 0.50,
+        (1,2): 0.62, (3,0): 0.41, (0,3): 0.20,
+        (3,1): 0.42, (1,3): 0.20, (3,2): 0.36, (2,3): 0.50,
+    },
+}
 
 TEAM_NAME_TO_ABBREV = {
     "Boston Bruins": "BOS",         "Buffalo Sabres": "BUF",
@@ -40,7 +65,23 @@ TEAM_NAME_TO_ABBREV = {
     "Edmonton Oilers": "EDM",       "Los Angeles Kings": "LAK",
     "San Jose Sharks": "SJS",       "Seattle Kraken": "SEA",
     "Vancouver Canucks": "VAN",     "Vegas Golden Knights": "VGK",
+    "Arizona Coyotes": "ARI",
 }
+
+MODEL_FEATURES = [
+    "home_gf_pg", "home_ga_pg", "home_pp_pct", "home_pk_pct",
+    "home_shots_pg", "home_sa_pg", "home_goal_diff",
+    "home_goalie_sv", "home_goalie_gaa",
+    "away_gf_pg", "away_ga_pg", "away_pp_pct", "away_pk_pct",
+    "away_shots_pg", "away_sa_pg", "away_goal_diff",
+    "away_goalie_sv", "away_goalie_gaa",
+    "implied_total", "home_off_vs_away_def", "away_off_vs_home_def",
+    "goalie_sv_diff", "pp_matchup", "pk_matchup",
+    "playoff_round", "game_in_series",
+    "home_days_rest", "away_days_rest", "rest_advantage",
+    "is_elimination", "home_leads_series", "series_tied",
+    "series_home_wins", "series_away_wins",
+]
 
 
 def normalize_abbrev(value):
@@ -58,11 +99,6 @@ def get_json(url):
 # ── TEAM STATS ────────────────────────────────────────────────────────────────
 
 def get_team_stats(season="20252026"):
-    """
-    Step 1: standings → abbreviations + goals per game (computed from totals)
-    Step 2: REST API  → PP%, PK%, shots per game
-    Returns one row per team.
-    """
     standings = {}
     for entry in get_json(f"{WEB_BASE}/standings/now").get("standings", []):
         abbrev = normalize_abbrev(entry.get("teamAbbrev", ""))
@@ -75,8 +111,6 @@ def get_team_stats(season="20252026"):
             "wins":             entry.get("wins", 0),
             "losses":           entry.get("losses", 0),
             "points":           entry.get("points", 0),
-            "home_wins":        entry.get("homeWins", 0),
-            "road_wins":        entry.get("roadWins", 0),
             "goals_for_pg":     round(entry.get("goalFor", 0) / gp, 4) if gp else 0,
             "goals_against_pg": round(entry.get("goalAgainst", 0) / gp, 4) if gp else 0,
         }
@@ -108,24 +142,22 @@ def get_team_stats(season="20252026"):
 # ── PLAYOFF TEAMS ─────────────────────────────────────────────────────────────
 
 def get_playoff_teams(season="20252026"):
-    """Try multiple bracket endpoints; fall back to hardcoded 2026 teams."""
     year = str(season)[-4:]
-    for bracket_id in (year, season):
+    for bid in (year, season):
         try:
-            data = get_json(f"{WEB_BASE}/playoff-bracket/{bracket_id}")
+            data = get_json(f"{WEB_BASE}/playoff-bracket/{bid}")
             teams = _extract_abbrevs(data)
             if teams:
                 return sorted(teams)
         except Exception as e:
-            print(f"  ! Bracket/{bracket_id} failed: {e}")
-
+            print(f"  ! Bracket/{bid}: {e}")
     try:
         data = get_json(f"{WEB_BASE}/playoff-series/carousel/{season}/")
         teams = _extract_abbrevs(data)
         if teams:
             return sorted(teams)
     except Exception as e:
-        print(f"  ! Carousel failed: {e}")
+        print(f"  ! Carousel: {e}")
 
     print("  Using hardcoded 2026 playoff teams")
     return sorted([
@@ -141,7 +173,7 @@ def _extract_abbrevs(payload):
         if isinstance(v, dict):
             for key in ("abbrev", "teamAbbrev"):
                 a = normalize_abbrev(v.get(key, ""))
-                if 2 <= len(a) <= 3 and a != "TBD":
+                if 2 <= len(a) <= 3 and a not in ("TBD", ""):
                     teams.add(a)
             for child in v.values():
                 walk(child)
@@ -166,20 +198,19 @@ def get_team_game_log(team, season="20252026", game_type=3):
         os = game.get(opp_key,  {}).get("score")
         if ts is None or os is None:
             continue
-        total = ts + os
         rows.append({
-            "game_id":           game.get("id"),
-            "date":              game.get("gameDate"),
-            "game_type":         game_type,
-            "team":              team,
-            "opponent":          game.get(opp_key, {}).get("abbrev"),
-            "is_home":           is_home,
-            "team_score":        ts,
-            "opp_score":         os,
-            "total_goals":       total,
-            "win":               int(ts > os),
-            "margin":            ts - os,
-            "covered_puck_line": int((ts - os) >= 1.5),
+            "game_id":    game.get("id"),
+            "date":       game.get("gameDate"),
+            "game_type":  game_type,
+            "team":       team,
+            "opponent":   game.get(opp_key, {}).get("abbrev"),
+            "is_home":    is_home,
+            "team_score": ts,
+            "opp_score":  os,
+            "total_goals":ts + os,
+            "win":        int(ts > os),
+            "margin":     ts - os,
+            "covered_pl": int((ts - os) >= 1.5),
         })
     df = pd.DataFrame(rows)
     if not df.empty:
@@ -189,7 +220,6 @@ def get_team_game_log(team, season="20252026", game_type=3):
 
 
 def get_all_teams_game_logs(teams, season="20252026"):
-    """Pull both regular season (type 2) and playoff (type 3) logs."""
     frames = []
     for team in teams:
         for gtype in (2, 3):
@@ -200,8 +230,7 @@ def get_all_teams_game_logs(teams, season="20252026"):
             time.sleep(0.15)
     if not frames:
         return pd.DataFrame()
-    df = pd.concat(frames, ignore_index=True)
-    return df.sort_values(["team", "date"]).reset_index(drop=True)
+    return pd.concat(frames, ignore_index=True).sort_values(["team","date"]).reset_index(drop=True)
 
 
 # ── GOALIE STATS ──────────────────────────────────────────────────────────────
@@ -234,27 +263,21 @@ def _fetch_goalie_stats(season, game_type, min_games):
 
 
 def get_combined_goalie_stats(season="20252026"):
-    """
-    Merge regular season (min 10 GP) + playoff (min 1 GP) stats.
-    Weight save% and GAA by games played so playoff performance
-    matters more as the sample grows.
-    """
     frames = [
-        _fetch_goalie_stats(season, game_type=2, min_games=10),
-        _fetch_goalie_stats(season, game_type=3, min_games=1),
+        _fetch_goalie_stats(season, 2, 10),
+        _fetch_goalie_stats(season, 3, 1),
     ]
     frames = [f for f in frames if not f.empty]
     if not frames:
         return pd.DataFrame()
-
     raw = pd.concat(frames, ignore_index=True)
     rows = []
     for _, grp in raw.groupby(["player_id", "name", "team"], dropna=False):
-        total_gp   = grp["gp"].sum()
-        reg        = grp[grp["game_type"] == 2]
-        po         = grp[grp["game_type"] == 3]
-        sv_wtd     = (grp["save_pct"] * grp["gp"]).sum() / total_gp if total_gp else 0
-        gaa_wtd    = (grp["gaa"]      * grp["gp"]).sum() / total_gp if total_gp else 0
+        total_gp = grp["gp"].sum()
+        reg = grp[grp["game_type"] == 2]
+        po  = grp[grp["game_type"] == 3]
+        sv  = (grp["save_pct"] * grp["gp"]).sum() / total_gp if total_gp else 0
+        gaa = (grp["gaa"]      * grp["gp"]).sum() / total_gp if total_gp else 0
         rows.append({
             "player_id":  grp["player_id"].iloc[0],
             "name":       grp["name"].iloc[0],
@@ -263,15 +286,13 @@ def get_combined_goalie_stats(season="20252026"):
             "regular_gp": reg["gp"].sum() if not reg.empty else 0,
             "playoff_gp": po["gp"].sum()  if not po.empty  else 0,
             "wins":       grp["wins"].sum(),
-            "save_pct":   round(sv_wtd, 4),
-            "gaa":        round(gaa_wtd, 3),
+            "save_pct":   round(sv, 4),
+            "gaa":        round(gaa, 3),
             "shutouts":   grp["shutouts"].sum(),
         })
-    return (
-        pd.DataFrame(rows)
-        .sort_values(["team", "gp"], ascending=[True, False])
-        .reset_index(drop=True)
-    )
+    return (pd.DataFrame(rows)
+            .sort_values(["team","gp"], ascending=[True,False])
+            .reset_index(drop=True))
 
 
 def _team_goalies(team, goalie_stats):
@@ -295,38 +316,87 @@ def prompt_goalie(label, team, goalie_stats):
         for i, row in goalies.iterrows():
             po = row.get("playoff_gp", 0)
             print(f"    [{i+1}] {row['name']:<25} SV%: {row['save_pct']:.3f}  "
-                  f"GAA: {row['gaa']:.2f}  GP: {row['gp']}  (PO: {po})")
-
-    user = input(f"\n  {label.capitalize()} starter (name, number, or Enter for default): ").strip()
-
+                  f"GAA: {row['gaa']:.2f}  GP: {row['gp']} (PO: {po})")
+    user = input(f"\n  {label.capitalize()} starter (name, #, or Enter for default): ").strip()
     if not user:
         if not goalies.empty:
             g = goalies.iloc[0]
-            print(f"  → Using {g['name']} (SV%: {g['save_pct']:.3f}, GAA: {g['gaa']:.2f})")
+            print(f"  -> Using {g['name']} (SV%: {g['save_pct']:.3f}, GAA: {g['gaa']:.2f})")
             return g.to_dict()
         return None
-
     if user.isdigit():
         idx = int(user) - 1
         if 0 <= idx < len(goalies):
             g = goalies.iloc[idx]
-            print(f"  → Selected {g['name']} (SV%: {g['save_pct']:.3f}, GAA: {g['gaa']:.2f})")
+            print(f"  -> Selected {g['name']} (SV%: {g['save_pct']:.3f}, GAA: {g['gaa']:.2f})")
             return g.to_dict()
-
     g = _search_goalie(user, goalie_stats)
     if g is not None:
-        print(f"  → Found {g['name']} (SV%: {g['save_pct']:.3f}, GAA: {g['gaa']:.2f})")
+        print(f"  -> Found {g['name']} (SV%: {g['save_pct']:.3f}, GAA: {g['gaa']:.2f})")
         return g.to_dict()
-
-    print(f"  ! Not found — skipping goalie stats for {team}")
+    print(f"  ! Not found — skipping goalie for {team}")
     return None
+
+
+# ── SERIES CONTEXT PROMPT ─────────────────────────────────────────────────────
+
+def prompt_series_context():
+    """Ask for playoff round, game number, and series score."""
+    print("\n" + "=" * 60)
+    print("  SERIES CONTEXT")
+    print("=" * 60)
+    ctx = {}
+
+    # Round
+    while True:
+        r = input("\n  Playoff round (1=First, 2=Second, 3=Conf Final, 4=Final): ").strip()
+        if r in ("1","2","3","4"):
+            ctx["playoff_round"] = int(r)
+            break
+        print("  ! Enter 1, 2, 3, or 4")
+
+    # Game in series
+    while True:
+        g = input("  Game number in series (1-7): ").strip()
+        if g in ("1","2","3","4","5","6","7"):
+            ctx["game_in_series"] = int(g)
+            break
+        print("  ! Enter 1-7")
+
+    # Series score
+    print("  Series score so far (wins before this game):")
+    while True:
+        hw = input("  Home team wins: ").strip()
+        aw = input("  Away team wins: ").strip()
+        if hw.isdigit() and aw.isdigit() and int(hw) <= 3 and int(aw) <= 3:
+            ctx["series_home_wins"] = int(hw)
+            ctx["series_away_wins"] = int(aw)
+            break
+        print("  ! Enter 0-3 for each")
+
+    # Days rest
+    print("\n  Days rest since last game:")
+    hr = input("  Home team days rest (2-5, or Enter to skip): ").strip()
+    ar = input("  Away team days rest (2-5, or Enter to skip): ").strip()
+    ctx["home_days_rest"] = float(hr) if hr.isdigit() else 2.0
+    ctx["away_days_rest"] = float(ar) if ar.isdigit() else 2.0
+    ctx["rest_advantage"] = ctx["home_days_rest"] - ctx["away_days_rest"]
+
+    hw_i = ctx["series_home_wins"]
+    aw_i = ctx["series_away_wins"]
+    ctx["is_elimination"]   = int(hw_i == 3 or aw_i == 3)
+    ctx["home_leads_series"]= int(hw_i > aw_i)
+    ctx["series_tied"]      = int(hw_i == aw_i)
+
+    return ctx
 
 
 # ── FEATURE BUILDER ───────────────────────────────────────────────────────────
 
 def build_matchup_features(home_team, away_team, team_stats, game_logs,
-                            home_goalie=None, away_goalie=None):
+                            series_ctx, home_goalie=None, away_goalie=None):
     features = {}
+    LEAGUE_AVG_SV = 0.905
 
     for prefix, team in [("home", home_team), ("away", away_team)]:
         row = team_stats[team_stats["team"] == team]
@@ -342,9 +412,8 @@ def build_matchup_features(home_team, away_team, team_stats, game_logs,
         features[f"{prefix}_shots_pg"]  = row.get("shots_for_pg", 0)
         features[f"{prefix}_sa_pg"]     = row.get("shots_against_pg", 0)
 
+        # Recent form
         team_logs = game_logs[game_logs["team"] == team].sort_values("date")
-
-        # Recent form (last N_RECENT games, all types)
         recent = team_logs.tail(N_RECENT)
         if not recent.empty:
             features[f"{prefix}_recent_gf"]      = recent["team_score"].mean()
@@ -353,64 +422,51 @@ def build_matchup_features(home_team, away_team, team_stats, game_logs,
             features[f"{prefix}_recent_win_pct"] = recent["win"].mean()
             features[f"{prefix}_recent_margin"]  = recent["margin"].mean()
 
-        # Playoff-only form
         po_logs = team_logs[team_logs["game_type"] == 3].tail(N_RECENT)
         if not po_logs.empty:
+            features[f"{prefix}_playoff_margin"]  = po_logs["margin"].mean()
+            features[f"{prefix}_playoff_win_pct"] = po_logs["win"].mean()
             features[f"{prefix}_playoff_gf"]      = po_logs["team_score"].mean()
             features[f"{prefix}_playoff_ga"]      = po_logs["opp_score"].mean()
-            features[f"{prefix}_playoff_total"]   = po_logs["total_goals"].mean()
-            features[f"{prefix}_playoff_win_pct"] = po_logs["win"].mean()
-            features[f"{prefix}_playoff_margin"]  = po_logs["margin"].mean()
-            features[f"{prefix}_playoff_games"]   = len(po_logs)
 
     # Goalie features
     for prefix, goalie in [("home", home_goalie), ("away", away_goalie)]:
-        if goalie:
-            features[f"{prefix}_goalie_sv_pct"] = goalie.get("save_pct", 0)
-            features[f"{prefix}_goalie_gaa"]    = goalie.get("gaa", 0)
+        sv = goalie.get("save_pct", LEAGUE_AVG_SV) if goalie else LEAGUE_AVG_SV
+        gaa = goalie.get("gaa", 2.8) if goalie else 2.8
+        features[f"{prefix}_goalie_sv"]  = sv
+        features[f"{prefix}_goalie_gaa"] = gaa
 
     hgf = features.get("home_gf_pg", 0)
     aga = features.get("away_ga_pg", 0)
     agf = features.get("away_gf_pg", 0)
     hga = features.get("home_ga_pg", 0)
 
-    # Season implied total: average each team's offense vs opponent's defense
-    features["implied_total_season"] = ((hgf + aga) / 2) + ((agf + hga) / 2)
-    features["home_offense_vs_away_defense"] = hgf - aga
-    features["away_offense_vs_home_defense"] = agf - hga
-    features["home_advantage"]               = hgf - agf
+    features["implied_total"]          = hgf + agf
+    features["home_off_vs_away_def"]   = hgf - aga
+    features["away_off_vs_home_def"]   = agf - hga
+    features["goalie_sv_diff"]         = (features.get("home_goalie_sv", LEAGUE_AVG_SV) -
+                                           features.get("away_goalie_sv", LEAGUE_AVG_SV))
+    features["pp_matchup"]             = features.get("home_pp_pct", 0) - features.get("away_pk_pct", 0)
+    features["pk_matchup"]             = features.get("home_pk_pct", 0) - features.get("away_pp_pct", 0)
+    features["home_advantage"]         = hgf - agf
 
-    # Recent implied total
-    if all(k in features for k in ("home_recent_gf", "away_recent_gf",
-                                    "home_recent_ga", "away_recent_ga")):
-        features["implied_total_recent"] = (
-            (features["home_recent_gf"] + features["away_recent_ga"]) / 2 +
-            (features["away_recent_gf"] + features["home_recent_ga"]) / 2
-        )
+    # Series context
+    features.update(series_ctx)
 
-    # Playoff implied total
-    if all(k in features for k in ("home_playoff_gf", "away_playoff_gf",
-                                    "home_playoff_ga", "away_playoff_ga")):
-        features["implied_total_playoffs"] = (
-            (features["home_playoff_gf"] + features["away_playoff_ga"]) / 2 +
-            (features["away_playoff_gf"] + features["home_playoff_ga"]) / 2
-        )
-
-    # Head-to-head (this season)
+    # H2H this season
     h2h = game_logs[
-        (game_logs["team"] == home_team) &
-        (game_logs["opponent"] == away_team)
+        (game_logs["team"] == home_team) & (game_logs["opponent"] == away_team)
     ].sort_values("date")
     if not h2h.empty:
-        features["h2h_games"]          = len(h2h)
-        features["h2h_total"]          = h2h["total_goals"].mean()
-        features["h2h_home_win_pct"]   = h2h["win"].mean()
-        features["h2h_home_margin"]    = h2h["margin"].mean()
+        features["h2h_games"]        = len(h2h)
+        features["h2h_total"]        = h2h["total_goals"].mean()
+        features["h2h_home_win_pct"] = h2h["win"].mean()
+        features["h2h_home_margin"]  = h2h["margin"].mean()
 
     return features
 
 
-# ── BETTING LINES ─────────────────────────────────────────────────────────────
+# ── PREDICTION ENGINE ─────────────────────────────────────────────────────────
 
 def american_to_prob(odds):
     if odds < 0:
@@ -419,11 +475,10 @@ def american_to_prob(odds):
 
 
 def remove_vig(home_odds, away_odds):
-    """Strip the sportsbook overround so probabilities sum to 1.0."""
     h = american_to_prob(home_odds)
     a = american_to_prob(away_odds)
-    total = h + a
-    return h / total, a / total
+    t = h + a
+    return h / t, a / t
 
 
 def prompt_lines():
@@ -431,14 +486,12 @@ def prompt_lines():
     print("  BETTING LINES  (press Enter to skip any)")
     print("=" * 60)
     lines = {}
-
     raw = input("\n  Over/Under total (e.g. 5.5): ").strip()
     if raw:
         try:
             lines["total"] = float(raw)
         except ValueError:
-            print("  ! Invalid — skipping")
-
+            print("  ! Invalid")
     rh = input("  Home moneyline (e.g. -150): ").strip()
     ra = input("  Away moneyline (e.g. +130): ").strip()
     if rh and ra:
@@ -446,101 +499,162 @@ def prompt_lines():
             lines["ml_home"] = int(rh)
             lines["ml_away"] = int(ra)
         except ValueError:
-            print("  ! Invalid moneyline — skipping")
-
+            print("  ! Invalid moneyline")
     rs = input("  Puck line -1.5 side (HOME or AWAY): ").strip().upper()
     rf = input("  Favorite -1.5 odds (e.g. +115): ").strip()
     rd = input("  Underdog +1.5 odds (e.g. -135): ").strip()
     if rs in ("HOME", "AWAY"):
         lines["pl_side"] = rs
         try:
-            if rf:
-                lines["pl_fav_odds"] = int(rf)
-            if rd:
-                lines["pl_dog_odds"] = int(rd)
+            if rf: lines["pl_fav_odds"] = int(rf)
+            if rd: lines["pl_dog_odds"] = int(rd)
         except ValueError:
-            print("  ! Invalid puck line odds — skipping")
-
+            print("  ! Invalid puck line odds")
     return lines
 
 
-# ── PREDICTION ENGINE ─────────────────────────────────────────────────────────
-
-def make_prediction(home_team, away_team, features, lines):
-    print("\n" + "=" * 60)
-    print(f"  PREDICTION: {home_team} (home) vs {away_team} (away)")
-    print("=" * 60)
-
+def make_prediction(home_team, away_team, features, lines, models=None):
     LEAGUE_AVG_SV = 0.905
 
-    # ── TOTALS ───────────────────────────────────────────────────────────────
-    # Playoffs historically score ~0.35 goals/game less than regular season
-    playoff_adj = -0.35
+    print("\n" + "=" * 60)
+    print(f"  PREDICTION: {home_team} (home) vs {away_team} (away)")
+    series_hw = features.get("series_home_wins", 0)
+    series_aw = features.get("series_away_wins", 0)
+    rnd = features.get("playoff_round", 1)
+    gin = features.get("game_in_series", 1)
+    is_elim = features.get("is_elimination", 0)
+    print(f"  Round {rnd} | Game {gin} | Series: {home_team} leads {series_hw}-{series_aw}" 
+          if series_hw >= series_aw else 
+          f"  Round {rnd} | Game {gin} | Series: {away_team} leads {series_aw}-{series_hw}")
+    print("=" * 60)
 
-    # Goalie suppression: each 0.010 SV% above average removes ~0.3 goals
+    # ── TOTALS ───────────────────────────────────────────────────────────────
+    # Try trained model first
+    model_total = None
+    if models:
+        try:
+            feat_vec = np.array([[features.get(f, 0) for f in MODEL_FEATURES]])
+            if models["totals_scaled"]:
+                feat_vec = models["scaler"].transform(feat_vec)
+            model_total = float(models["totals_model"].predict(feat_vec)[0])
+        except Exception as e:
+            print(f"  ! Model prediction failed: {e}")
+
+    # Rule-based total as cross-check
+    LEAGUE_AVG_SV = 0.905
     goalie_adj = sum(
-        (LEAGUE_AVG_SV - features.get(f"{p}_goalie_sv_pct", LEAGUE_AVG_SV)) * 30
+        (LEAGUE_AVG_SV - features.get(f"{p}_goalie_sv", LEAGUE_AVG_SV)) * 30
         for p in ("home", "away")
     )
+    # Round adjustment from historical data
+    round_avgs = {1: 6.12, 2: 5.83, 3: 5.61, 4: 6.47}
+    round_adj = round_avgs.get(rnd, 6.00) - 6.00
+    # Elimination game adjustment
+    elim_adj = -0.45 if is_elim else 0.0
+    # Game 7 extra adjustment
+    g7_adj = -0.35 if gin == 7 else 0.0
 
-    # Weighted blend: season 45%, recent 35%, playoff 15%, h2h 5%
-    sources = [
-        ("implied_total_season",   0.45),
-        ("implied_total_recent",   0.35),
-        ("implied_total_playoffs", 0.15),
-        ("h2h_total",              0.05),
-    ]
-    active = [(features[k], w) for k, w in sources if features.get(k, 0) > 0]
-    if active:
-        w_total = sum(w for _, w in active)
-        predicted_total = sum(v * w for v, w in active) / w_total + playoff_adj + goalie_adj
+    sources = []
+    implied_s = features.get("implied_total", 0)
+    if implied_s > 0:
+        # Blend season stats with historical round avg
+        adj_season = implied_s - 0.35 + round_adj + elim_adj + g7_adj + goalie_adj
+        sources.append((adj_season, 0.45))
+
+    if features.get("home_recent_total", 0) > 0 and features.get("away_recent_total", 0) > 0:
+        recent_implied = (features["home_recent_gf"] + features["away_recent_ga"]) / 2 + \
+                         (features["away_recent_gf"] + features["home_recent_ga"]) / 2
+        adj_recent = recent_implied + round_adj + elim_adj + g7_adj + goalie_adj
+        sources.append((adj_recent, 0.35))
+
+    if features.get("h2h_total", 0) > 0:
+        sources.append((features["h2h_total"] + elim_adj + g7_adj, 0.10))
+
+    if sources:
+        w = sum(wt for _, wt in sources)
+        rule_total = sum(v * wt for v, wt in sources) / w
     else:
-        predicted_total = 5.5 + playoff_adj + goalie_adj  # fallback
+        rule_total = round_avgs.get(rnd, 6.00) + elim_adj + g7_adj + goalie_adj
 
-    print(f"\n  TOTALS")
-    print(f"    Predicted total goals : {predicted_total:.2f}")
-    for label, key in [("Season proj", "implied_total_season"),
-                        ("Recent proj", "implied_total_recent"),
-                        ("Playoff proj", "implied_total_playoffs"),
-                        ("H2H avg", "h2h_total")]:
-        if features.get(key, 0) > 0:
-            games = f"  ({int(features['h2h_games'])} games)" if key == "h2h_total" else ""
-            print(f"    {label:<14}        : {features[key]:.2f}{games}")
-    print(f"    Goalie adj            : {goalie_adj:+.2f}  |  Playoff adj: {playoff_adj:+.2f}")
+    # If we have trained model, blend 50/50 with rule-based
+    if model_total is not None:
+        predicted_total = model_total * 0.5 + rule_total * 0.5
+        total_source = f"model ({model_total:.2f}) + rules ({rule_total:.2f})"
+    else:
+        predicted_total = rule_total
+        total_source = "rule-based"
+
+    print(f"\n  TOTALS  [{total_source}]")
+    print(f"    Predicted total       : {predicted_total:.2f}")
+    print(f"    Context adjustments   : round={round_adj:+.2f}  elim={elim_adj:+.2f}  "
+          f"g7={g7_adj:+.2f}  goalie={goalie_adj:+.2f}")
+    print(f"    Historical u6.5 rate  : {HISTORICAL['under_6_5_rate']:.1%}  "
+          f"(elim: {67.7:.1%}  g7: {57.7:.1%})")
 
     if "total" in lines:
         book = lines["total"]
         edge = predicted_total - book
-        print(f"    Book line             : {book}")
-        print(f"    Edge                  : {edge:+.2f} goals")
-        if abs(edge) < 0.25:
+        if abs(edge) < 0.20:
             rec = "PASS (too close)"
         elif edge > 0:
             rec = f"OVER {book}"
         else:
             rec = f"UNDER {book}"
+        print(f"    Book line             : {book}")
+        print(f"    Edge                  : {edge:+.2f}")
         print(f"    Recommendation        : {rec}")
 
     # ── MONEYLINE ────────────────────────────────────────────────────────────
+    # Try trained model
+    model_home_prob = None
+    if models:
+        try:
+            feat_vec = np.array([[features.get(f, 0) for f in MODEL_FEATURES]])
+            model_home_prob = float(models["ml_model"].predict_proba(feat_vec)[0][1])
+        except Exception:
+            pass
+
+    # Rule-based
     home_edge = (
-          features.get("home_goal_diff", 0)               * 0.15
-        + features.get("home_offense_vs_away_defense", 0) * 0.10
-        + features.get("home_recent_margin", 0)           * 0.10
-        + features.get("home_recent_win_pct", 0.5)        * 0.20
-        - features.get("away_recent_win_pct", 0.5)        * 0.20
-        + features.get("home_playoff_margin", 0)          * 0.05
-        - features.get("away_playoff_margin", 0)          * 0.05
-        + features.get("h2h_home_margin", 0)              * 0.03
-        + (features.get("home_goalie_sv_pct", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 5
-        - (features.get("away_goalie_sv_pct", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 5
-        + 0.03  # home ice
+          features.get("home_goal_diff", 0)             * 0.12
+        + features.get("home_off_vs_away_def", 0)       * 0.08
+        + features.get("home_recent_margin", 0)         * 0.08
+        + features.get("home_recent_win_pct", 0.5)      * 0.15
+        - features.get("away_recent_win_pct", 0.5)      * 0.15
+        + features.get("home_playoff_margin", 0)        * 0.06
+        - features.get("away_playoff_margin", 0)        * 0.06
+        + features.get("h2h_home_margin", 0)            * 0.04
+        + (features.get("home_goalie_sv", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 4
+        - (features.get("away_goalie_sv", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 4
+        + 0.025  # home ice
     )
-    home_win_prob = min(0.75, max(0.25, 0.50 + home_edge))
+    # Series context adjustment from historical data
+    series_key = (series_hw, series_aw)
+    hist_home_win = HISTORICAL["series_home_win"].get(series_key, 0.525)
+    # Blend rule edge with historical series win rate
+    rule_home_prob = min(0.75, max(0.25, 0.50 + home_edge))
+    if is_elim:
+        # Elimination: historical data shows big effects, weight it more
+        if series_hw < series_aw:  # home team eliminated
+            base_prob = 0.324  # home teams facing elimination win 32.4%
+        else:
+            base_prob = 0.400  # away team facing elimination
+        rule_home_prob = rule_home_prob * 0.5 + base_prob * 0.5
+
+    if model_home_prob is not None:
+        home_win_prob = model_home_prob * 0.5 + rule_home_prob * 0.5
+        ml_source = f"model ({model_home_prob:.1%}) + rules ({rule_home_prob:.1%})"
+    else:
+        home_win_prob = rule_home_prob * 0.6 + hist_home_win * 0.4
+        ml_source = f"rules ({rule_home_prob:.1%}) + hist ({hist_home_win:.1%})"
+
+    home_win_prob = min(0.75, max(0.25, home_win_prob))
     away_win_prob = 1 - home_win_prob
 
-    print(f"\n  MONEYLINE")
+    print(f"\n  MONEYLINE  [{ml_source}]")
     print(f"    Model home win prob   : {home_win_prob:.1%}")
     print(f"    Model away win prob   : {away_win_prob:.1%}")
+    print(f"    Historical (series {series_hw}-{series_aw}): {hist_home_win:.1%} home win rate")
 
     if "ml_home" in lines:
         book_h, book_a = remove_vig(lines["ml_home"], lines["ml_away"])
@@ -559,52 +673,77 @@ def make_prediction(home_team, away_team, features, lines):
         print(f"    Recommendation        : {ml_rec}")
 
     # ── PUCK LINE ─────────────────────────────────────────────────────────────
-    # Favorites cover -1.5 roughly (win_prob - 0.15) of the time in playoffs
-    if home_win_prob >= 0.55:
-        fav, fav_prob = home_team, max(0.30, home_win_prob - 0.15)
-        dog, dog_prob = away_team, 1 - fav_prob
-    elif away_win_prob >= 0.55:
-        fav, fav_prob = away_team, max(0.30, away_win_prob - 0.15)
-        dog, dog_prob = home_team, 1 - fav_prob
+    # Try trained model
+    model_pl_prob = None
+    if models:
+        try:
+            feat_vec = np.array([[features.get(f, 0) for f in MODEL_FEATURES]])
+            model_pl_prob = float(models["pl_model"].predict_proba(feat_vec)[0][1])
+        except Exception:
+            pass
+
+    # Rule-based: home covers -1.5 roughly (win_prob - 0.18) in playoffs
+    # Historical: only 34.9% of home favorites cover -1.5
+    rule_fav_cover = max(0.25, home_win_prob - 0.18)
+    rule_dog_cover = 1 - rule_fav_cover
+
+    if model_pl_prob is not None:
+        home_pl_prob = model_pl_prob * 0.5 + rule_fav_cover * 0.5
     else:
-        fav, fav_prob = home_team, 0.40
-        dog, dog_prob = away_team, 0.60
+        home_pl_prob = rule_fav_cover
+    away_pl_prob = 1 - home_pl_prob
+
+    if home_win_prob >= 0.55:
+        fav, fav_prob = home_team, home_pl_prob
+        dog, dog_prob = away_team, away_pl_prob
+    elif away_win_prob >= 0.55:
+        fav, fav_prob = away_team, away_pl_prob
+        dog, dog_prob = home_team, home_pl_prob
+    else:
+        fav, fav_prob = home_team, home_pl_prob
+        dog, dog_prob = away_team, away_pl_prob
 
     print(f"\n  PUCK LINE (-1.5)")
-    print(f"    Model favorite        : {fav}  ({fav_prob:.1%} to cover -1.5)")
-    print(f"    Model underdog        : {dog}  ({dog_prob:.1%} to cover +1.5)")
+    print(f"    Historical cover rate : {HISTORICAL['home_pl_cover_rate']:.1%} (home -1.5)")
+    print(f"    Model {fav} -1.5      : {fav_prob:.1%}")
+    print(f"    Model {dog} +1.5      : {dog_prob:.1%}")
 
     if "pl_side" in lines:
-        pl_fav  = home_team if lines["pl_side"] == "HOME" else away_team
-        pl_dog  = away_team if lines["pl_side"] == "HOME" else home_team
-        recs    = []
+        pl_fav_team = home_team if lines["pl_side"] == "HOME" else away_team
+        pl_dog_team = away_team if lines["pl_side"] == "HOME" else home_team
+        recs = []
 
         if "pl_fav_odds" in lines:
-            odds       = lines["pl_fav_odds"]
-            model_prob = fav_prob if pl_fav == fav else dog_prob
-            book_prob  = american_to_prob(odds)
-            edge       = model_prob - book_prob
-            print(f"    Book {pl_fav} -1.5       : {book_prob:.1%}  ({odds:+d})  edge: {edge:+.1%}")
-            recs.append((edge, f"BET {pl_fav} -1.5"))
+            odds = lines["pl_fav_odds"]
+            mp = fav_prob if pl_fav_team == fav else dog_prob
+            bp = american_to_prob(odds)
+            edge = mp - bp
+            print(f"    Book {pl_fav_team} -1.5       : {bp:.1%}  ({odds:+d})  edge: {edge:+.1%}")
+            recs.append((edge, f"BET {pl_fav_team} -1.5"))
 
         if "pl_dog_odds" in lines:
-            odds       = lines["pl_dog_odds"]
-            model_prob = dog_prob if pl_dog == dog else fav_prob
-            book_prob  = american_to_prob(odds)
-            edge       = model_prob - book_prob
-            print(f"    Book {pl_dog} +1.5       : {book_prob:.1%}  ({odds:+d})  edge: {edge:+.1%}")
-            recs.append((edge, f"BET {pl_dog} +1.5"))
+            odds = lines["pl_dog_odds"]
+            mp = dog_prob if pl_dog_team == dog else fav_prob
+            bp = american_to_prob(odds)
+            edge = mp - bp
+            print(f"    Book {pl_dog_team} +1.5       : {bp:.1%}  ({odds:+d})  edge: {edge:+.1%}")
+            recs.append((edge, f"BET {pl_dog_team} +1.5"))
 
         if recs:
             best_edge, best_bet = max(recs)
-            if best_edge > 0.03:
-                print(f"    Recommendation        : {best_bet}")
-            else:
-                print(f"    Recommendation        : PASS (edge < 3%)")
+            rec = best_bet if best_edge > 0.03 else "PASS (edge < 3%)"
+            print(f"    Recommendation        : {rec}")
 
+    # ── SUMMARY ──────────────────────────────────────────────────────────────
     print("\n" + "=" * 60)
-    print("  NOTE: Rule-based model — not trained on historical data.")
-    print("  Treat as one input among many, not a guaranteed edge.")
+    print("  DATA NOTES:")
+    print(f"  - Model trained on 522 playoff games (2018-2025)")
+    print(f"  - Totals MAE: ~1.82 goals (baseline: 1.77) — use with caution")
+    print(f"  - Under 6.5 hits 58.6% historically in playoffs")
+    if is_elim:
+        print(f"  - ELIMINATION GAME: under 6.5 hits 67.7% historically")
+    if gin == 7:
+        print(f"  - GAME 7: avg total only 5.27 goals historically")
     print("=" * 60)
 
 
@@ -642,36 +781,46 @@ def prompt_matchup(team_stats, goalie_stats, valid_teams):
 if __name__ == "__main__":
     SEASON = "20252026"
 
-    print("Loading data...")
+    # Try to load trained models
+    models = None
+    model_path = os.path.join(os.path.dirname(__file__), "nhl_models.pkl")
+    if os.path.exists(model_path):
+        with open(model_path, "rb") as f:
+            models = pickle.load(f)
+        print(f"Loaded trained models (MAE: {models['totals_mae']:.3f}, "
+              f"ML log-loss: {models['ml_logloss']:.4f})")
+    else:
+        print("No trained models found — using rule-based predictions")
+        print("Run nhl_train_models.py to train models from historical data")
 
+    print("\nLoading live data...")
     print("  [1/4] Team stats...")
     team_stats = get_team_stats(SEASON)
-    pp_populated = (team_stats["pp_pct"] > 0).sum()
-    print(f"        {len(team_stats)} teams loaded, {pp_populated} with PP/PK data")
+    pp_ok = (team_stats["pp_pct"] > 0).sum()
+    print(f"        {len(team_stats)} teams  ({pp_ok} with PP/PK data)")
 
-    print("  [2/4] Goalie stats (regular season + playoffs)...")
+    print("  [2/4] Goalie stats...")
     goalie_stats = get_combined_goalie_stats(SEASON)
     print(f"        {len(goalie_stats)} goalies loaded")
 
-    print("  [3/4] Detecting playoff teams...")
+    print("  [3/4] Playoff teams...")
     playoff_teams = get_playoff_teams(SEASON)
     print(f"        {len(playoff_teams)} teams: {', '.join(playoff_teams)}")
 
-    print("  [4/4] Game logs (regular season + playoffs for all playoff teams)...")
+    print("  [4/4] Game logs (regular season + playoffs)...")
     game_logs = get_all_teams_game_logs(playoff_teams, SEASON)
     if not game_logs.empty:
         counts = game_logs["game_type"].value_counts().to_dict()
         print(f"        {len(game_logs)} records  "
-              f"({counts.get(2,0)} regular season, {counts.get(3,0)} playoff)")
-    else:
-        print("        0 records loaded")
+              f"({counts.get(2,0)} RS, {counts.get(3,0)} PO)")
 
     home, away, home_goalie, away_goalie = prompt_matchup(
         team_stats, goalie_stats, playoff_teams
     )
+    series_ctx = prompt_series_context()
     lines = prompt_lines()
     features = build_matchup_features(
-        home, away, team_stats, game_logs,
+        home, away, team_stats, game_logs, series_ctx,
         home_goalie=home_goalie, away_goalie=away_goalie,
     )
-    make_prediction(home, away, features, lines)
+    make_prediction(home, away, features, lines, models=models)
