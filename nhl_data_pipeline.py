@@ -463,6 +463,33 @@ def build_matchup_features(home_team, away_team, team_stats, game_logs,
         features["h2h_home_win_pct"] = h2h["win"].mean()
         features["h2h_home_margin"]  = h2h["margin"].mean()
 
+    # Series scoring averages (goals per game in THIS series so far)
+    series_games = game_logs[
+        (game_logs["game_type"] == 3) &
+        (
+            ((game_logs["team"] == home_team) & (game_logs["opponent"] == away_team)) |
+            ((game_logs["team"] == away_team) & (game_logs["opponent"] == home_team))
+        )
+    ].drop_duplicates(subset="game_id").sort_values("date")
+
+    if not series_games.empty:
+        home_rows = series_games[series_games["team"] == home_team]
+        away_rows = series_games[series_games["team"] == away_team]
+        if not home_rows.empty:
+            features["series_home_gf_pg"]   = home_rows["team_score"].mean()
+            features["series_home_ga_pg"]   = home_rows["opp_score"].mean()
+            features["series_total_pg"]     = home_rows["total_goals"].mean()
+            features["series_games_played"] = len(home_rows)
+            features["series_home_win_pct"] = home_rows["win"].mean()
+        if not away_rows.empty:
+            features["series_away_gf_pg"]   = away_rows["team_score"].mean()
+            features["series_away_ga_pg"]   = away_rows["opp_score"].mean()
+            
+        # If away team has no rows, derive from home rows (same games, flipped)
+        if away_rows.empty and not home_rows.empty:
+            features["series_away_gf_pg"]   = home_rows["opp_score"].mean()
+            features["series_away_ga_pg"]   = home_rows["team_score"].mean()
+
     return features
 
 
@@ -568,7 +595,18 @@ def make_prediction(home_team, away_team, features, lines, models=None):
         sources.append((adj_recent, 0.35))
 
     if features.get("h2h_total", 0) > 0:
-        sources.append((features["h2h_total"] + elim_adj + g7_adj, 0.10))
+        sources.append((features["h2h_total"] + elim_adj + g7_adj, 0.05))
+
+    # Series scoring this series — strong signal if available
+    if features.get("series_total_pg", 0) > 0:
+        adj_series = features["series_total_pg"] + elim_adj + g7_adj + goalie_adj
+        sources.append((adj_series, 0.20))
+        if features.get("series_home_gf_pg", 0) > 0 and features.get("series_away_gf_pg", 0) > 0:
+            series_implied = (
+                (features["series_home_gf_pg"] + features.get("series_away_ga_pg", 0)) / 2 +
+                (features["series_away_gf_pg"] + features.get("series_home_ga_pg", 0)) / 2
+            )
+            sources.append((series_implied + elim_adj + g7_adj + goalie_adj, 0.10))
 
     if sources:
         w = sum(wt for _, wt in sources)
@@ -588,8 +626,13 @@ def make_prediction(home_team, away_team, features, lines, models=None):
     print(f"    Predicted total       : {predicted_total:.2f}")
     print(f"    Context adjustments   : round={round_adj:+.2f}  elim={elim_adj:+.2f}  "
           f"g7={g7_adj:+.2f}  goalie={goalie_adj:+.2f}")
+    if features.get("series_total_pg", 0) > 0:
+        n = int(features.get("series_games_played", 0))
+        print(f"    Series avg total      : {features['series_total_pg']:.2f} goals/game  ({n} games played)")
+        print(f"    Series scoring        : {home_team} {features.get('series_home_gf_pg',0):.2f} gf/g  "
+              f"{away_team} {features.get('series_away_gf_pg',0):.2f} gf/g")
     print(f"    Historical u6.5 rate  : {HISTORICAL['under_6_5_rate']:.1%}  "
-          f"(elim: {67.7:.1%}  g7: {57.7:.1%})")
+          f"(elim: 67.7%  g7: 57.7%)")
 
     if "total" in lines:
         book = lines["total"]
