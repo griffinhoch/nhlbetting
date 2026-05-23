@@ -276,15 +276,30 @@ def get_combined_goalie_stats(season="20252026"):
         total_gp = grp["gp"].sum()
         reg = grp[grp["game_type"] == 2]
         po  = grp[grp["game_type"] == 3]
-        sv  = (grp["save_pct"] * grp["gp"]).sum() / total_gp if total_gp else 0
-        gaa = (grp["gaa"]      * grp["gp"]).sum() / total_gp if total_gp else 0
+        reg_gp  = reg["gp"].sum() if not reg.empty else 0
+        po_gp   = po["gp"].sum()  if not po.empty  else 0
+        reg_sv  = float(reg["save_pct"].iloc[0]) if not reg.empty else 0
+        reg_gaa = float(reg["gaa"].iloc[0])      if not reg.empty else 0
+        po_sv   = float(po["save_pct"].iloc[0])  if not po.empty  else 0
+        po_gaa  = float(po["gaa"].iloc[0])        if not po.empty  else 0
+        # Playoff games weighted 3x — hot playoff goalie matters more than 82-game RS avg
+        if po_gp > 0 and reg_gp > 0:
+            w_reg = reg_gp; w_po = po_gp * 3; w_tot = w_reg + w_po
+            sv  = (reg_sv * w_reg  + po_sv  * w_po)  / w_tot
+            gaa = (reg_gaa * w_reg + po_gaa * w_po) / w_tot
+        elif po_gp > 0:
+            sv, gaa = po_sv, po_gaa
+        else:
+            sv, gaa = reg_sv, reg_gaa
         rows.append({
             "player_id":  grp["player_id"].iloc[0],
             "name":       grp["name"].iloc[0],
             "team":       grp["team"].iloc[0],
             "gp":         total_gp,
-            "regular_gp": reg["gp"].sum() if not reg.empty else 0,
-            "playoff_gp": po["gp"].sum()  if not po.empty  else 0,
+            "regular_gp": reg_gp,
+            "playoff_gp": po_gp,
+            "reg_sv_pct": round(reg_sv, 4),
+            "po_sv_pct":  round(po_sv, 4),
             "wins":       grp["wins"].sum(),
             "save_pct":   round(sv, 4),
             "gaa":        round(gaa, 3),
@@ -314,9 +329,15 @@ def prompt_goalie(label, team, goalie_stats):
         print("    (none found)")
     else:
         for i, row in goalies.iterrows():
-            po = row.get("playoff_gp", 0)
-            print(f"    [{i+1}] {row['name']:<25} SV%: {row['save_pct']:.3f}  "
-                  f"GAA: {row['gaa']:.2f}  GP: {row['gp']} (PO: {po})")
+            po_gp  = row.get("playoff_gp", 0)
+            reg_sv = row.get("reg_sv_pct", row.get("save_pct", 0))
+            po_sv  = row.get("po_sv_pct", 0)
+            if po_gp > 0:
+                sv_str = f"RS: {reg_sv:.3f} / PO: {po_sv:.3f} (wtd: {row['save_pct']:.3f})"
+            else:
+                sv_str = f"SV%: {row['save_pct']:.3f}"
+            print(f"    [{i+1}] {row['name']:<25} {sv_str}  GAA: {row['gaa']:.2f}  "
+                  f"RS: {row.get('regular_gp',0)}gp  PO: {po_gp}gp")
     user = input(f"\n  {label.capitalize()} starter (name, #, or Enter for default): ").strip()
     if not user:
         if not goalies.empty:
@@ -484,11 +505,18 @@ def build_matchup_features(home_team, away_team, team_stats, game_logs,
         if not away_rows.empty:
             features["series_away_gf_pg"]   = away_rows["team_score"].mean()
             features["series_away_ga_pg"]   = away_rows["opp_score"].mean()
-            
-        # If away team has no rows, derive from home rows (same games, flipped)
-        if away_rows.empty and not home_rows.empty:
+        elif not home_rows.empty:
+            # Derive from home rows (flipped)
             features["series_away_gf_pg"]   = home_rows["opp_score"].mean()
             features["series_away_ga_pg"]   = home_rows["team_score"].mean()
+
+        # Series momentum: wins in last 3 games
+        if not home_rows.empty and len(home_rows) >= 2:
+            last3 = home_rows.tail(3)
+            features["series_home_last3_wins"] = int(last3["win"].sum())
+            features["series_home_momentum"]   = float(last3["win"].mean() - 0.5)
+            features["series_away_last3_wins"] = int((1 - last3["win"]).sum())
+            features["series_away_momentum"]   = float((1 - last3["win"]).mean() - 0.5)
 
     return features
 
@@ -667,6 +695,8 @@ def make_prediction(home_team, away_team, features, lines, models=None):
         + features.get("home_playoff_margin", 0)        * 0.06
         - features.get("away_playoff_margin", 0)        * 0.06
         + features.get("h2h_home_margin", 0)            * 0.04
+        + features.get("series_home_momentum", 0)       * 0.12
+        - features.get("series_away_momentum", 0)       * 0.12
         + (features.get("home_goalie_sv", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 4
         - (features.get("away_goalie_sv", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 4
         + 0.025  # home ice
@@ -698,6 +728,10 @@ def make_prediction(home_team, away_team, features, lines, models=None):
     print(f"    Model home win prob   : {home_win_prob:.1%}")
     print(f"    Model away win prob   : {away_win_prob:.1%}")
     print(f"    Historical (series {series_hw}-{series_aw}): {hist_home_win:.1%} home win rate")
+    if "series_home_momentum" in features:
+        h3 = int(features.get("series_home_last3_wins", 0))
+        a3 = int(features.get("series_away_last3_wins", 0))
+        print(f"    Series momentum       : {home_team} {h3}/3  {away_team} {a3}/3 (last 3 games)")
 
     if "ml_home" in lines:
         book_h, book_a = remove_vig(lines["ml_home"], lines["ml_away"])
