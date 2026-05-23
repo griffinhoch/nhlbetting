@@ -300,6 +300,8 @@ def get_combined_goalie_stats(season="20252026"):
             "playoff_gp": po_gp,
             "reg_sv_pct": round(reg_sv, 4),
             "po_sv_pct":  round(po_sv, 4),
+            "reg_gaa":    round(reg_gaa, 3),
+            "po_gaa":     round(po_gaa, 3),
             "wins":       grp["wins"].sum(),
             "save_pct":   round(sv, 4),
             "gaa":        round(gaa, 3),
@@ -333,10 +335,14 @@ def prompt_goalie(label, team, goalie_stats):
             reg_sv = row.get("reg_sv_pct", row.get("save_pct", 0))
             po_sv  = row.get("po_sv_pct", 0)
             if po_gp > 0:
-                sv_str = f"RS: {reg_sv:.3f} / PO: {po_sv:.3f} (wtd: {row['save_pct']:.3f})"
+                reg_gaa = row.get("reg_gaa", row.get("gaa", 0))
+                po_gaa  = row.get("po_gaa", 0)
+                sv_str  = (f"RS: {reg_sv:.3f}/{reg_gaa:.2f}  "
+                           f"PO: {po_sv:.3f}/{po_gaa:.2f}  "
+                           f"wtd: {row['save_pct']:.3f}/{row['gaa']:.2f}")
             else:
-                sv_str = f"SV%: {row['save_pct']:.3f}"
-            print(f"    [{i+1}] {row['name']:<25} {sv_str}  GAA: {row['gaa']:.2f}  "
+                sv_str = f"SV%: {row['save_pct']:.3f}  GAA: {row['gaa']:.2f}"
+            print(f"    [{i+1}] {row['name']:<25} {sv_str}  "
                   f"RS: {row.get('regular_gp',0)}gp  PO: {po_gp}gp")
     user = input(f"\n  {label.capitalize()} starter (name, #, or Enter for default): ").strip()
     if not user:
