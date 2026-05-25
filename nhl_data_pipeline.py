@@ -161,9 +161,7 @@ def get_playoff_teams(season="20252026"):
 
     print("  Using hardcoded 2026 playoff teams")
     return sorted([
-        "ANA", "BOS", "BUF", "CAR", "COL", "DAL",
-        "LAK", "MIN", "MTL", "OTT", "PHI", "PIT",
-        "TBL", "UTA", "VGK", "WPG",
+        "CAR", "COL", "MTL", "VGK",
     ])
 
 
@@ -335,14 +333,10 @@ def prompt_goalie(label, team, goalie_stats):
             reg_sv = row.get("reg_sv_pct", row.get("save_pct", 0))
             po_sv  = row.get("po_sv_pct", 0)
             if po_gp > 0:
-                reg_gaa = row.get("reg_gaa", row.get("gaa", 0))
-                po_gaa  = row.get("po_gaa", 0)
-                sv_str  = (f"RS: {reg_sv:.3f}/{reg_gaa:.2f}  "
-                           f"PO: {po_sv:.3f}/{po_gaa:.2f}  "
-                           f"wtd: {row['save_pct']:.3f}/{row['gaa']:.2f}")
+                sv_str = f"RS: {reg_sv:.3f} / PO: {po_sv:.3f} (wtd: {row['save_pct']:.3f})"
             else:
-                sv_str = f"SV%: {row['save_pct']:.3f}  GAA: {row['gaa']:.2f}"
-            print(f"    [{i+1}] {row['name']:<25} {sv_str}  "
+                sv_str = f"SV%: {row['save_pct']:.3f}"
+            print(f"    [{i+1}] {row['name']:<25} {sv_str}  GAA: {row['gaa']:.2f}  "
                   f"RS: {row.get('regular_gp',0)}gp  PO: {po_gp}gp")
     user = input(f"\n  {label.capitalize()} starter (name, #, or Enter for default): ").strip()
     if not user:
@@ -603,10 +597,11 @@ def make_prediction(home_team, away_team, features, lines, models=None):
 
     # Rule-based total as cross-check
     LEAGUE_AVG_SV = 0.905
-    goalie_adj = sum(
-        (LEAGUE_AVG_SV - features.get(f"{p}_goalie_sv", LEAGUE_AVG_SV)) * 30
+    raw_goalie_adj = sum(
+        (LEAGUE_AVG_SV - features.get(f"{p}_goalie_sv", LEAGUE_AVG_SV)) * 15
         for p in ("home", "away")
     )
+    goalie_adj = max(-0.40, min(0.40, raw_goalie_adj))
     # Round adjustment from historical data
     round_avgs = {1: 6.12, 2: 5.83, 3: 5.61, 4: 6.47}
     round_adj = round_avgs.get(rnd, 6.00) - 6.00
@@ -693,20 +688,22 @@ def make_prediction(home_team, away_team, features, lines, models=None):
 
     # Rule-based
     home_edge = (
-          features.get("home_goal_diff", 0)             * 0.12
-        + features.get("home_off_vs_away_def", 0)       * 0.08
-        + features.get("home_recent_margin", 0)         * 0.08
-        + features.get("home_recent_win_pct", 0.5)      * 0.15
-        - features.get("away_recent_win_pct", 0.5)      * 0.15
-        + features.get("home_playoff_margin", 0)        * 0.06
-        - features.get("away_playoff_margin", 0)        * 0.06
-        + features.get("h2h_home_margin", 0)            * 0.04
-        + features.get("series_home_momentum", 0)       * 0.12
-        - features.get("series_away_momentum", 0)       * 0.12
-        + (features.get("home_goalie_sv", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 4
-        - (features.get("away_goalie_sv", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 4
+          features.get("home_goal_diff", 0)             * 0.06
+        + features.get("home_off_vs_away_def", 0)       * 0.04
+        + features.get("home_recent_margin", 0)         * 0.04
+        + features.get("home_recent_win_pct", 0.5)      * 0.08
+        - features.get("away_recent_win_pct", 0.5)      * 0.08
+        + features.get("home_playoff_margin", 0)        * 0.03
+        - features.get("away_playoff_margin", 0)        * 0.03
+        + features.get("h2h_home_margin", 0)            * 0.02
+        + features.get("series_home_momentum", 0)       * 0.06
+        - features.get("series_away_momentum", 0)       * 0.06
+        + (features.get("home_goalie_sv", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 2
+        - (features.get("away_goalie_sv", LEAGUE_AVG_SV) - LEAGUE_AVG_SV) * 2
         + 0.025  # home ice
     )
+    # Hard cap: rule-based edge capped at ±15% from 50/50
+    home_edge = max(-0.15, min(0.15, home_edge))
     # Series context adjustment from historical data
     series_key = (series_hw, series_aw)
     hist_home_win = HISTORICAL["series_home_win"].get(series_key, 0.525)
@@ -765,26 +762,24 @@ def make_prediction(home_team, away_team, features, lines, models=None):
         except Exception:
             pass
 
-    # Rule-based: home covers -1.5 roughly (win_prob - 0.18) in playoffs
-    # Historical: only 34.9% of home favorites cover -1.5
-    rule_fav_cover = max(0.25, home_win_prob - 0.18)
-    rule_dog_cover = 1 - rule_fav_cover
+    # Puck line derived directly from win prob — keeps it consistent with ML
+    # Cover rate ≈ win_prob - 0.18 (historically in playoffs)
+    COVER_DISCOUNT = 0.18
+    home_cover_prob = max(0.15, min(0.65, home_win_prob - COVER_DISCOUNT))
+    away_cover_prob = max(0.15, min(0.65, away_win_prob - COVER_DISCOUNT))
 
     if model_pl_prob is not None:
-        home_pl_prob = model_pl_prob * 0.5 + rule_fav_cover * 0.5
-    else:
-        home_pl_prob = rule_fav_cover
-    away_pl_prob = 1 - home_pl_prob
+        # Only blend if model agrees on which team is favorite
+        if (model_pl_prob > 0.5) == (home_win_prob >= away_win_prob):
+            home_cover_prob = model_pl_prob * 0.4 + home_cover_prob * 0.6
+            away_cover_prob = 1 - home_cover_prob
 
-    if home_win_prob >= 0.55:
-        fav, fav_prob = home_team, home_pl_prob
-        dog, dog_prob = away_team, away_pl_prob
-    elif away_win_prob >= 0.55:
-        fav, fav_prob = away_team, away_pl_prob
-        dog, dog_prob = home_team, home_pl_prob
+    if home_win_prob >= away_win_prob:
+        fav, fav_prob = home_team, home_cover_prob
+        dog, dog_prob = away_team, 1 - home_cover_prob
     else:
-        fav, fav_prob = home_team, home_pl_prob
-        dog, dog_prob = away_team, away_pl_prob
+        fav, fav_prob = away_team, away_cover_prob
+        dog, dog_prob = home_team, 1 - away_cover_prob
 
     print(f"\n  PUCK LINE (-1.5)")
     print(f"    Historical cover rate : {HISTORICAL['home_pl_cover_rate']:.1%} (home -1.5)")
@@ -796,9 +791,14 @@ def make_prediction(home_team, away_team, features, lines, models=None):
         pl_dog_team = away_team if lines["pl_side"] == "HOME" else home_team
         recs = []
 
+        cover_probs = {
+            home_team: home_cover_prob,
+            away_team: away_cover_prob,
+        }
+
         if "pl_fav_odds" in lines:
             odds = lines["pl_fav_odds"]
-            mp = fav_prob if pl_fav_team == fav else dog_prob
+            mp = cover_probs[pl_fav_team]
             bp = american_to_prob(odds)
             edge = mp - bp
             print(f"    Book {pl_fav_team} -1.5       : {bp:.1%}  ({odds:+d})  edge: {edge:+.1%}")
@@ -806,7 +806,7 @@ def make_prediction(home_team, away_team, features, lines, models=None):
 
         if "pl_dog_odds" in lines:
             odds = lines["pl_dog_odds"]
-            mp = dog_prob if pl_dog_team == dog else fav_prob
+            mp = 1 - cover_probs[pl_fav_team]
             bp = american_to_prob(odds)
             edge = mp - bp
             print(f"    Book {pl_dog_team} +1.5       : {bp:.1%}  ({odds:+d})  edge: {edge:+.1%}")
