@@ -43,6 +43,7 @@ SEASONS = [
     "20222023",
     "20232024",
     "20242025",
+    "20252026",
 ]
 
 # Full 32/31/30-team rosters change year to year (Seattle joined 2021-22,
