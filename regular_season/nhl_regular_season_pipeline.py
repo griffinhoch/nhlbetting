@@ -23,6 +23,7 @@ WEB_BASE   = "https://api-web.nhle.com/v1"
 STATS_BASE = "https://api.nhle.com/stats/rest/en"
 TIMEOUT    = 15
 N_RECENT   = 15
+CURRENT_SEASON = "20262027"  # 2026-2027 NHL season
 LEAGUE_AVG_SV = 0.905
 
 # Regular-season fallback assumptions. These are intentionally conservative.
@@ -85,7 +86,7 @@ def get_json(url):
 
 # ── TEAM STATS ────────────────────────────────────────────────────────────────
 
-def get_team_stats(season="20252026"):
+def get_team_stats(season=CURRENT_SEASON):
     standings = {}
     for entry in get_json(f"{WEB_BASE}/standings/now").get("standings", []):
         abbrev = normalize_abbrev(entry.get("teamAbbrev", ""))
@@ -135,7 +136,7 @@ def get_all_teams(team_stats):
 
 # ── GAME LOGS ─────────────────────────────────────────────────────────────────
 
-def get_team_game_log(team, season="20252026", game_type=2):
+def get_team_game_log(team, season=CURRENT_SEASON, game_type=2):
     rows = []
     for game in get_json(f"{WEB_BASE}/club-schedule-season/{team}/{season}").get("games", []):
         if game.get("gameType") != game_type:
@@ -168,7 +169,7 @@ def get_team_game_log(team, season="20252026", game_type=2):
     return df
 
 
-def get_all_teams_game_logs(teams, season="20252026"):
+def get_all_teams_game_logs(teams, season=CURRENT_SEASON):
     frames = []
     for team in teams:
         try:
@@ -211,7 +212,7 @@ def _fetch_goalie_stats(season, game_type=2, min_games=3):
     return pd.DataFrame(rows)
 
 
-def get_combined_goalie_stats(season="20252026"):
+def get_combined_goalie_stats(season=CURRENT_SEASON):
     df = _fetch_goalie_stats(season, game_type=2, min_games=3)
     if df.empty:
         return df
@@ -421,12 +422,21 @@ def make_prediction(home_team, away_team, features, lines, models=None):
     model_pl_prob = None
     if models and models.get("model_context") == "regular_season":
         try:
-            feat_vec = np.array([[features.get(f, 0) for f in MODEL_FEATURES]])
-            if models.get("totals_scaled", False):
-                feat_vec = models["scaler"].transform(feat_vec)
-            model_total = float(models["totals_model"].predict(feat_vec)[0])
-            model_home_prob = float(models["ml_model"].predict_proba(feat_vec)[0][1])
-            model_pl_prob = float(models["pl_model"].predict_proba(feat_vec)[0][1])
+            # Use the exact feature list saved with the regular-season model.
+            # This prevents feature-count mismatches if the pipeline has extra live features.
+            model_features = models.get("features", MODEL_FEATURES)
+            feat_vec_raw = np.array([[features.get(f, 0) for f in model_features]])
+
+            # Only the totals model may be scaled. ML and puck-line models were trained on raw X.
+            feat_vec_total = (
+                models["scaler"].transform(feat_vec_raw)
+                if models.get("totals_scaled", False)
+                else feat_vec_raw
+            )
+
+            model_total = float(models["totals_model"].predict(feat_vec_total)[0])
+            model_home_prob = float(models["ml_model"].predict_proba(feat_vec_raw)[0][1])
+            model_pl_prob = float(models["pl_model"].predict_proba(feat_vec_raw)[0][1])
         except Exception as e:
             print(f"  ! Regular-season model prediction failed: {e}")
     elif models:
@@ -628,19 +638,23 @@ def prompt_matchup(team_stats, goalie_stats, valid_teams):
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    SEASON = "20252026"
+    SEASON = CURRENT_SEASON
 
     models = None
-    model_path = os.path.join(os.path.dirname(__file__), "nhl_models_regular_season.pkl")
-    if os.path.exists(model_path):
+    model_candidates = [
+        os.path.join(os.path.dirname(__file__), "nhl_models_regular_season.pkl"),
+        os.path.join(os.path.dirname(__file__), "nhl_models_regular_season(1).pkl"),
+    ]
+    model_path = next((p for p in model_candidates if os.path.exists(p)), None)
+    if model_path:
         with open(model_path, "rb") as f:
             models = pickle.load(f)
-        print("Loaded regular-season trained models")
+        print(f"Loaded regular-season trained models from {os.path.basename(model_path)}")
     else:
         print("No regular-season trained models found — using rule-based predictions")
         print("Optional: train/save models as nhl_models_regular_season.pkl with model_context='regular_season'")
 
-    print("\nLoading live regular-season data...")
+    print(f"\nLoading live regular-season data for season {SEASON}...")
     print("  [1/4] Team stats...")
     team_stats = get_team_stats(SEASON)
     pp_ok = (team_stats["pp_pct"] > 0).sum()
